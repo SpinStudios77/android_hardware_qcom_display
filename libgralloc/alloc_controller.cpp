@@ -73,11 +73,30 @@ static bool canFallback(int usage, bool triedSystem)
     return true;
 }
 
-/* The default policy is to return cached buffers unless the client explicity
+/**
+ * useUncached() - decides whether the processor's cache is used for a buffer
+ * @usage: what the buffer is for, GRALLOC_USAGE_...
+ *
+ * The default policy is to return cached buffers unless the client explicity
  * sets the PRIVATE_UNCACHED flag or indicates that the buffer will be rarely
  * read or written in software. Any combination with a _RARELY_ flag will be
- * treated as uncached. */
+ * treated as uncached.
+ *
+ * So is a buffer without any software usage. The OpenGL driver fills such a
+ * buffer with the processor when glTexSubImage2D() is called for a texture that
+ * is an EGLImage of it, as Android does for every hardware bitmap. It doesn't
+ * clean the cache after that, so the GPU saw stale memory in some lines of the
+ * picture. Camera and video ask for a certain heap and care for the cache
+ * themselves, their buffers stay cached.
+ *
+ * Return: true for uncached memory
+ */
 static bool useUncached(const int& usage) {
+    if (!(usage & (GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK |
+                   GRALLOC_USAGE_HW_CAMERA_MASK | GRALLOC_USAGE_HW_VIDEO_ENCODER |
+                   GRALLOC_HEAP_MASK)))
+        return true;
+
     if ((usage & GRALLOC_USAGE_PROTECTED) or
         (usage & GRALLOC_USAGE_PRIVATE_UNCACHED) or
         ((usage & GRALLOC_USAGE_SW_WRITE_MASK) == GRALLOC_USAGE_SW_WRITE_RARELY) or
