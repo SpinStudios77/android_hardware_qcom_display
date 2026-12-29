@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include "hwc_mdpcomp.h"
 #include <sys/ioctl.h>
@@ -292,6 +294,22 @@ MDPComp::LayerCache::LayerCache() {
     reset();
 }
 
+/*
+ * Tells whether a layer can't stay in the framebuffer as it was drawn there before.
+ * HWC2on1 has only passed on since December 2026 what changes in a layer. Until then every layer
+ * counted as new in each frame, and that stays so unless persist.hwc.layercache is 1.
+ * @param layer the layer
+ * @return true if it has to be composed again
+ */
+static bool needsComposition(const hwc_layer_1_t* layer) {
+    static const bool cache = [] {
+        char value[PROPERTY_VALUE_MAX];
+        property_get("persist.hwc.layercache", value, "0");
+        return atoi(value) == 1;
+    }();
+    return !cache || layerUpdating(layer);
+}
+
 void MDPComp::LayerCache::reset() {
     memset(&isFBComposed, true, sizeof(isFBComposed));
     memset(&drop, false, sizeof(drop));
@@ -314,7 +332,7 @@ bool MDPComp::LayerCache::isSameFrame(const FrameInfo& curFrame,
             return false;
         }
         hwc_layer_1_t const* layer = &list->hwLayers[i];
-        if(curFrame.isFBComposed[i] && layerUpdating(layer)) {
+        if(curFrame.isFBComposed[i] && needsComposition(layer)) {
             return false;
         }
     }
@@ -334,7 +352,7 @@ bool MDPComp::LayerCache::isSameFrame(hwc_context_t *ctx, int dpy,
 
     for(int i = 0; i < layerCount; i++) {
         hwc_layer_1_t const* layer = &list->hwLayers[i];
-        if(layerUpdating(layer))
+        if(needsComposition(layer))
             return false;
     }
 
@@ -541,8 +559,32 @@ bool MDPComp::validateAndApplyROI(hwc_context_t *ctx,
     return true;
 }
 
+/*
+ * Tells whether the panel needs a whole picture: it was switched on, or the display's colors
+ * (Night Light, color calibration) were changed since the last call, and what it shows already
+ * would keep the old ones.
+ * @return true if so, or if the kernel can't tell
+ */
+static bool needsWholePicture() {
+    static const int fd = open("/sys/class/graphics/fb0/msm_fb_whole_pictures",
+                               O_RDONLY | O_CLOEXEC);
+    static int last = -1;
+    char text[16];
+    const ssize_t length = fd < 0 ? -1 : pread(fd, text, sizeof(text) - 1, 0);
+    if(length <= 0)
+        return true;
+    text[length] = '\0';
+    const int now = atoi(text);
+    const bool changed = now != last;
+    last = now;
+    return changed;
+}
+
 bool MDPComp::canDoPartialUpdate(hwc_context_t *ctx,
                                hwc_display_contents_1_t* list){
+    if(!sEnablePartialFrameUpdate)
+        return false;
+    const bool whole = needsWholePicture();
     if(!qdutils::MDPVersion::getInstance().isPartialUpdateEnabled() || mDpy ||
        isSkipPresent(ctx, mDpy) || (list->flags & HWC_GEOMETRY_CHANGED)||
        isDisplaySplit(ctx, mDpy)) {
@@ -552,7 +594,7 @@ bool MDPComp::canDoPartialUpdate(hwc_context_t *ctx,
     if(ctx->listStats[mDpy].secureUI)
         return false;
 
-    return true;
+    return !whole;
 }
 
 /* Calculate ROI for the frame by accounting all the layer's dispalyFrame which
@@ -581,6 +623,13 @@ void MDPComp::generateROI(hwc_context_t *ctx, hwc_display_contents_1_t* list) {
 
             roi = getUnion(roi, updatingRect);
         }
+    }
+
+    // What apps report as changed can lack a row or two of soft edges
+    if(isValidRect(roi)) {
+        const int margin = 4;
+        roi.top = max(roi.top - margin, fullFrame.top);
+        roi.bottom = min(roi.bottom + margin, fullFrame.bottom);
     }
 
     // Align ROI coordinates to panel restrictions
@@ -1351,7 +1400,7 @@ void MDPComp::updateLayerCache(hwc_context_t* ctx,
 
     for(int i = 0; i < numAppLayers; i++) {
         hwc_layer_1_t * layer = &list->hwLayers[i];
-        if (!layerUpdating(layer)) {
+        if (!needsComposition(layer)) {
             if(!frame.drop[i])
                 fbCount++;
             frame.isFBComposed[i] = true;
